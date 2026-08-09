@@ -65,8 +65,10 @@ sequenceDiagram
 
     Note over TC,SE3: --- Decision ---
     TC->>TC: Все YES → commit_ts=1001
-    TC->>TC: WAL: COMMIT_DECISION + Sync()
-    TC->>TC: state → COMMITTED
+    TC->>TC: WAL: Append(COMMIT_DECISION) — без Sync()
+    TC->>TC: state → COMMITTED, staged в pending_group_commits_
+    Note over TC: ⏱ group commit: до 1мс ожидания,<br/>затем один Sync() на весь батч
+    TC->>TC: FlushPendingCommits(): Sync()
 
     Note over TC,SE3: --- Finalize ---
     par
@@ -85,12 +87,13 @@ sequenceDiagram
 
 ### 1. Begin
 
-Клиент вызывает `BeginTransaction`. [TxCoordinator](Transaction-TxCoordinator) на Core 0:
+Клиент вызывает `BeginTransaction` (опционально с `priority`). [TxCoordinator](Transaction-TxCoordinator) на Core 0:
 - назначает `tx_id` (автоинкремент);
 - назначает `snapshot_ts` (автоинкремент);
+- назначает `priority` (из запроса, либо `kTxPriorityNormal` по умолчанию — см. [[Design-MVCC-Transactions]]);
 - создаёт `TxRecord` со state=ACTIVE;
 - пишет `TX_BEGIN` в WAL Core 0;
-- возвращает `tx_id` и `snapshot_ts` клиенту.
+- возвращает `tx_id`, `snapshot_ts` и фактически назначенный `priority` клиенту.
 
 ### 2. Execute
 
@@ -101,10 +104,10 @@ sequenceDiagram
 - Видит committed версии ≤ snapshot_ts;
 - Не видит чужие intent'ы.
 
-**SET**: маршрутизируется на owner core → `WriteIntent(key, value, tx_id)`:
+**SET**: TxCoordinator подставляет `priority` транзакции в задачу и маршрутизирует на owner core → `WriteIntent(key, value, tx_id)`:
 - Создаёт uncommitted intent;
-- Если другая транзакция уже имеет intent → `WRITE_CONFLICT`;
-- INTENT записывается в WAL;
+- Если другая транзакция уже имеет intent → `WRITE_CONFLICT`, owner core считает `retry_after_ms` по streak-у конфликтов и `priority` (см. ниже);
+- INTENT записывается в WAL (только при успехе);
 - TxCoordinator добавляет ядро в `participant_cores`.
 
 ### 3. Commit — Prepare phase
@@ -120,8 +123,13 @@ TxCoordinator отправляет `TX_PREPARE_REQUEST` на каждый partic
 ### 4. Commit — Decision phase
 
 TxCoordinator собирает голоса:
-- **Все YES** → назначает `commit_ts`, пишет `COMMIT_DECISION` в WAL, `Sync()`;
-- **Хотя бы один NO** → пишет `ABORT_DECISION` в WAL.
+- **Все YES** → назначает `commit_ts`, пишет `COMMIT_DECISION` в WAL (`Append`, без немедленного `Sync()`),
+  откладывает finalize в `pending_group_commits_`. Реальный `Sync()` (один на все транзакции, накопленные с
+  прошлого раза) делает периодический `FlushPendingCommits()` — **group commit**, см.
+  [Transaction-TxCoordinator § Group commit](Transaction-TxCoordinator#group-commit--батчинг-fsync). Finalize
+  (шаг 5) не начинается раньше, чем этот `Sync()` отработает — клиент не может узнать об успешном commit раньше
+  реальной durability;
+- **Хотя бы один NO** → пишет `ABORT_DECISION` в WAL (без `Sync()` — не входит в group commit, см. ниже).
 
 ### 5. Commit — Finalize phase
 
@@ -159,10 +167,12 @@ sequenceDiagram
 ```
 Tx1: WriteIntent("key", "A", tx_id=1) → OK
 Tx2: WriteIntent("key", "B", tx_id=2) → WRITE_CONFLICT
-     → Execute response: success=false, error="write_write_conflict"
+     → Execute response: success=false, error="write_write_conflict", retry_after_ms=N
 ```
 
-Обнаруживается **сразу** при Execute, не при Commit.
+Обнаруживается **сразу** при Execute, не при Commit. Решается по no-wait — первый intent побеждает, возраст/приоритет транзакции исход не меняет.
+
+`retry_after_ms` — подсказка клиенту (экспоненциальный backoff с jitter, масштабируемый по `priority` транзакции), а не гарантия того, что повтор пройдёт успешно. Подробности и границы этого механизма — [[Design-MVCC-Transactions]], раздел «Priority + retry-backoff».
 
 ### Stale transaction
 
@@ -177,8 +187,9 @@ Tx начата → клиент исчез → нет heartbeat → 30с timeou
 |------|-----------|-----------|-------|
 | Begin | TxCoordinator (Core 0) | TX_BEGIN | Нет |
 | Execute SET | KvExecutor (owner core) | INTENT | Нет |
-| Prepare YES | KvExecutor (owner core) | PREPARE | **Да** |
-| Decision | TxCoordinator (Core 0) | COMMIT/ABORT_DECISION | **Да** |
+| Prepare YES | KvExecutor (owner core) | PREPARE | **Да** (сразу, не батчится) |
+| Decision (commit) | TxCoordinator (Core 0) | COMMIT_DECISION | **Да, но батчится** — group commit, до 1мс, один `Sync()` на несколько транзакций сразу |
+| Decision (abort) | TxCoordinator (Core 0) | ABORT_DECISION | Нет |
 | Finalize | KvExecutor (owner core) | COMMIT/ABORT_FINALIZE | Нет |
 
 ## См. также
